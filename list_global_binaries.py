@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import pathlib
@@ -14,10 +15,12 @@ import site
 import subprocess
 import sys
 import sysconfig
+import threading
+import time
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import metadata as importlib_metadata
-from typing import Iterable
+from typing import Callable, Iterable
 
 
 @dataclass(frozen=True)
@@ -28,6 +31,13 @@ class Row:
     description: str
     location: str
     crate: str = "-"
+
+
+@dataclass(frozen=True)
+class Provider:
+    name: str
+    status_text: str
+    collect: Callable[[], list[Row]]
 
 
 TOOL_COLORS = {
@@ -74,6 +84,76 @@ DOTFILES_TO_SCAN = [
     ".bash_profile",
     ".profile",
 ]
+
+class ProgressLogger:
+    def __init__(self, enabled: bool, dynamic: bool) -> None:
+        self.enabled = enabled
+        self.dynamic = dynamic and enabled
+        self.start_time = time.monotonic()
+        self.lock = threading.Lock()
+        self.provider_order: list[str] = []
+        self.provider_states: dict[str, tuple[str, str]] = {}
+        self.workers = 0
+        self.rendered_lines = 0
+
+    def _elapsed(self) -> str:
+        return f"{time.monotonic() - self.start_time:6.1f}s"
+
+    def start(self, providers: list[Provider], workers: int) -> None:
+        if not self.enabled:
+            return
+        with self.lock:
+            self.start_time = time.monotonic()
+            self.provider_order = [provider.name for provider in providers]
+            self.provider_states = {
+                provider.name: ("queued", provider.status_text) for provider in providers
+            }
+            self.workers = workers
+            if self.dynamic:
+                self._render_dynamic()
+            else:
+                print(
+                    f"[{self._elapsed()}] main      info     starting {len(providers)} providers with {workers} workers",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    def update(self, provider: str, status: str, message: str) -> None:
+        if not self.enabled:
+            return
+        with self.lock:
+            self.provider_states[provider] = (status, message)
+            if self.dynamic:
+                self._render_dynamic()
+            else:
+                print(
+                    f"[{self._elapsed()}] {provider:<9} {status:<8} {message}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    def _render_dynamic(self) -> None:
+        done_count = sum(
+            1 for status, _ in self.provider_states.values() if status in {"done", "failed"}
+        )
+        total = len(self.provider_order)
+        lines = [
+            f"[{self._elapsed()}] providers {done_count}/{total} complete | workers={self.workers}"
+        ]
+        for provider_name in self.provider_order:
+            status, message = self.provider_states.get(provider_name, ("queued", "waiting"))
+            lines.append(f"{provider_name:<9} {status:<8} {message}")
+
+        if self.rendered_lines:
+            sys.stderr.write(f"\033[{self.rendered_lines}F")
+
+        for line in lines:
+            sys.stderr.write("\033[2K")
+            sys.stderr.write(line)
+            sys.stderr.write("\n")
+
+        sys.stderr.flush()
+        self.rendered_lines = len(lines)
 
 
 def run_command(args: list[str], timeout_seconds: int | None = None) -> str | None:
@@ -1145,6 +1225,74 @@ def dedupe_and_sort(rows: list[Row]) -> list[Row]:
     )
 
 
+def get_providers() -> list[Provider]:
+    return [
+        Provider("cargo", "collecting cargo binaries", collect_cargo_rows),
+        Provider("go", "collecting go binaries", collect_go_rows),
+        Provider("brew", "collecting homebrew binaries", collect_brew_rows),
+        Provider("alias", "collecting shell aliases", collect_alias_rows),
+        Provider("pip", "collecting python global scripts", collect_pip_rows),
+        Provider("pip-user", "collecting python user scripts", collect_pip_user_rows),
+        Provider("pipx", "collecting pipx binaries", collect_pipx_rows),
+        Provider("uv", "collecting uv tool binaries", collect_uv_rows),
+        Provider("conda", "collecting conda scripts", collect_conda_rows),
+        Provider("npm", "collecting npm binaries", collect_npm_rows),
+        Provider("pnpm", "collecting pnpm binaries", collect_pnpm_rows),
+        Provider("yarn", "collecting yarn binaries", collect_yarn_rows),
+        Provider("bun", "collecting bun binaries", collect_bun_rows),
+        Provider("path-home", "collecting executables from home PATH", collect_path_home_rows),
+    ]
+
+
+def should_show_progress(progress_mode: str) -> bool:
+    if progress_mode == "always":
+        return True
+    if progress_mode == "never":
+        return False
+    return sys.stderr.isatty()
+
+
+def resolve_worker_count(requested: int | None, provider_count: int) -> int:
+    if requested is not None:
+        return max(1, min(requested, provider_count))
+    return max(1, min(provider_count, max(4, os.cpu_count() or 4)))
+
+
+def collect_provider_rows(provider: Provider, progress: ProgressLogger) -> list[Row]:
+    start = time.monotonic()
+    progress.update(provider.name, "running", provider.status_text)
+    try:
+        rows = provider.collect()
+    except Exception as exc:
+        progress.update(provider.name, "failed", f"{exc.__class__.__name__}: {exc}")
+        return []
+    elapsed = time.monotonic() - start
+    noun = "row" if len(rows) == 1 else "rows"
+    progress.update(provider.name, "done", f"{len(rows)} {noun} in {elapsed:.1f}s")
+    return rows
+
+
+def collect_all_rows(
+    providers: list[Provider], progress: ProgressLogger, workers: int
+) -> dict[str, list[Row]]:
+    progress.start(providers, workers)
+
+    collected: dict[str, list[Row]] = {provider.name: [] for provider in providers}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        future_to_provider = {
+            executor.submit(collect_provider_rows, provider, progress): provider
+            for provider in providers
+        }
+        for future in concurrent.futures.as_completed(future_to_provider):
+            provider = future_to_provider[future]
+            try:
+                collected[provider.name] = future.result()
+            except Exception as exc:
+                progress.update(provider.name, "failed", f"{exc.__class__.__name__}: {exc}")
+                collected[provider.name] = []
+    return collected
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="List globally installed binaries from common package managers."
@@ -1155,27 +1303,40 @@ def parse_args() -> argparse.Namespace:
         default="auto",
         help="Color mode for provider names (default: auto).",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--progress",
+        choices=["auto", "always", "never"],
+        default="auto",
+        help="Show provider status updates on stderr (default: auto).",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Number of provider workers (default: auto).",
+    )
+    args = parser.parse_args()
+    if args.workers is not None and args.workers <= 0:
+        parser.error("--workers must be a positive integer")
+    return args
 
 
 def main() -> int:
     args = parse_args()
-    primary_rows = dedupe_and_sort(
-        collect_cargo_rows()
-        + collect_go_rows()
-        + collect_brew_rows()
-        + collect_alias_rows()
-        + collect_pip_rows()
-        + collect_pip_user_rows()
-        + collect_pipx_rows()
-        + collect_uv_rows()
-        + collect_conda_rows()
-        + collect_npm_rows()
-        + collect_pnpm_rows()
-        + collect_yarn_rows()
-        + collect_bun_rows()
+    providers = get_providers()
+    progress = ProgressLogger(
+        enabled=should_show_progress(args.progress),
+        dynamic=sys.stderr.isatty(),
     )
-    path_home_rows = filter_path_home_rows(collect_path_home_rows(), primary_rows)
+    workers = resolve_worker_count(args.workers, len(providers))
+
+    by_provider = collect_all_rows(providers, progress, workers)
+
+    primary_provider_names = [provider.name for provider in providers if provider.name != "path-home"]
+    primary_rows = dedupe_and_sort(
+        [row for name in primary_provider_names for row in by_provider.get(name, [])]
+    )
+    path_home_rows = filter_path_home_rows(by_provider.get("path-home", []), primary_rows)
     rows = dedupe_and_sort(primary_rows + path_home_rows)
 
     if not rows:
