@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import concurrent.futures
 import json
 import os
@@ -1215,12 +1216,19 @@ def print_table(rows: list[Row], use_color: bool) -> None:
 
 def dedupe_and_sort(rows: list[Row]) -> list[Row]:
     unique = {(r.tool, r.name, r.crate, r.version, r.description, r.location): r for r in rows}
+    unique_rows = list(unique.values())
+    tool_occurrences = Counter(row.tool for row in unique_rows)
+    path_cli_tools = {"path-home", "path-cli"}
+
     return sorted(
-        unique.values(),
+        unique_rows,
         key=lambda r: (
+            r.tool in path_cli_tools,
+            -tool_occurrences[r.tool],
             TOOL_ORDER.get(r.tool, 500),
-            r.location.lower() if r.tool == "path-home" else r.name.lower(),
-            r.name.lower() if r.tool == "path-home" else r.location.lower(),
+            r.tool.lower(),
+            r.name.lower(),
+            r.location.lower(),
         ),
     )
 
